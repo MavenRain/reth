@@ -3,10 +3,14 @@
 use metrics::{Gauge, Histogram};
 use reth_metrics::Metrics;
 
-pub use reth_trie_parallel::state_root_task::{
-    evm_state_to_hashed_post_state, PayloadStateRootTaskHandle, StateAccessHint, StateHookSender,
-    StateRootComputeOutcome, StateRootHandle, StateRootHashedUpdateStream, StateRootHintStream,
-    StateRootMessage, StateRootSink, StateRootStreams, StateRootUpdateHook,
+pub use reth_trie_parallel::{
+    root::ParallelStateRootError,
+    state_root_task::{
+        evm_state_to_hashed_post_state, PayloadStateRootTaskHandle, StateAccessHint,
+        StateHookSender, StateRootComputeOutcome, StateRootHandle, StateRootHashedUpdateStream,
+        StateRootHintStream, StateRootMessage, StateRootSink, StateRootStreams,
+        StateRootUpdateHook,
+    },
 };
 
 /// The default max targets, for limiting the number of account and storage proof targets to be

@@ -195,6 +195,83 @@ where
         &self,
         ctx: StateRootTaskContext<'_, N, P, Evm>,
     ) -> ProviderResult<PreparedStateRootTask<N>>;
+
+    /// Prepares the optional payload-builder state-root task used for FCU-triggered block building.
+    ///
+    /// This is consulted on every FCU that carries payload attributes. Returning `None` means the
+    /// payload builder computes the state root itself; the stock builders fall back to a
+    /// synchronous MPT state root. The default implementation returns `None`.
+    fn prepare_payload_builder(
+        &self,
+        _ctx: PayloadStateRootTaskContext<'_, N, P, Evm>,
+    ) -> ProviderResult<Option<PayloadStateRootTaskHandle>> {
+        Ok(None)
+    }
+}
+
+/// Data available while preparing one payload-builder state-root task.
+pub struct PayloadStateRootTaskContext<'a, N, P, Evm>
+where
+    N: NodePrimitives,
+    Evm: ConfigureEvm<Primitives = N>,
+{
+    payload_processor: &'a PayloadProcessor<Evm>,
+    parent_hash: B256,
+    parent_state_root: B256,
+    timestamp: u64,
+    provider_builder: StateProviderBuilder<N, P>,
+    overlay_factory: OverlayStateProviderFactory<P, N>,
+    config: &'a TreeConfig,
+}
+
+impl<N, P, Evm> fmt::Debug for PayloadStateRootTaskContext<'_, N, P, Evm>
+where
+    N: NodePrimitives,
+    Evm: ConfigureEvm<Primitives = N>,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PayloadStateRootTaskContext")
+            .field("parent_hash", &self.parent_hash)
+            .field("parent_state_root", &self.parent_state_root)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<N, P, Evm> PayloadStateRootTaskContext<'_, N, P, Evm>
+where
+    N: NodePrimitives,
+    Evm: ConfigureEvm<Primitives = N>,
+{
+    /// Returns the parent block hash for the payload being built.
+    pub const fn parent_hash(&self) -> B256 {
+        self.parent_hash
+    }
+
+    /// Returns the parent state root for the payload being built.
+    pub const fn parent_state_root(&self) -> B256 {
+        self.parent_state_root
+    }
+
+    /// Returns the timestamp of the payload being built, taken from the payload attributes.
+    ///
+    /// Strategies that switch behavior at a fork activation can dispatch on this value.
+    pub const fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    /// Returns the task runtime used by payload processing.
+    pub const fn executor(&self) -> &reth_tasks::Runtime {
+        self.payload_processor.executor()
+    }
+
+    /// Returns a clone of the state provider builder.
+    pub fn provider_builder(&self) -> StateProviderBuilder<N, P>
+    where
+        P: Clone,
+    {
+        self.provider_builder.clone()
+    }
 }
 
 /// Data available while preparing one state-root task.
@@ -423,6 +500,38 @@ where
             }),
             streams,
             hashed_state_rx,
+        ))
+    }
+
+    fn prepare_payload_builder(
+        &self,
+        ctx: PayloadStateRootTaskContext<'_, N, P, Evm>,
+    ) -> ProviderResult<Option<PayloadStateRootTaskHandle>> {
+        let PayloadStateRootTaskContext {
+            payload_processor,
+            parent_state_root,
+            overlay_factory,
+            config,
+            ..
+        } = ctx;
+
+        // Sharing the engine state-root task with the payload builder is opt-in.
+        if !config.share_sparse_trie_with_payload_builder() || config.skip_state_root() {
+            return Ok(None)
+        }
+
+        Ok(Some(
+            payload_processor
+                .spawn_state_root(
+                    overlay_factory,
+                    parent_state_root,
+                    // Full proof workers — tx count unknown at FCU time because the
+                    // block is built incrementally.
+                    false,
+                    config,
+                    None,
+                )
+                .into_payload_state_root_task(),
         ))
     }
 }
@@ -2224,10 +2333,14 @@ pub trait EngineValidator<
     fn cache_for(&self, _block_hash: B256) -> Option<SavedCache>;
 
     /// Spawns a state-root task and returns an opaque handle for the payload builder.
+    ///
+    /// `timestamp` is the timestamp of the payload being built, taken from the payload
+    /// attributes.
     fn payload_state_root_task_for(
         &self,
         parent_hash: B256,
         parent_state_root: B256,
+        timestamp: u64,
         state: &EngineApiTreeState<N>,
     ) -> Option<PayloadStateRootTaskHandle>;
 }
@@ -2317,26 +2430,47 @@ where
         &self,
         parent_hash: B256,
         parent_state_root: B256,
+        timestamp: u64,
         state: &EngineApiTreeState<N>,
     ) -> Option<PayloadStateRootTaskHandle> {
+        let provider_builder = match self.state_provider_builder(parent_hash, state) {
+            Ok(Some(provider_builder)) => provider_builder,
+            Ok(None) => return None,
+            Err(err) => {
+                warn!(
+                    target: "engine::tree::payload_validator",
+                    %err,
+                    %parent_hash,
+                    "failed to prepare payload-builder state-root provider"
+                );
+                return None
+            }
+        };
         let overlay_factory = OverlayStateProviderFactory::new(
             self.provider.clone(),
             Self::overlay_builder_for_parent(parent_hash, state, self.changeset_cache.clone()),
         );
 
-        Some(
-            self.payload_processor
-                .spawn_state_root(
-                    overlay_factory,
-                    parent_state_root,
-                    // Full proof workers — tx count unknown at FCU time (block built
-                    // incrementally)
-                    false,
-                    &self.config,
-                    None,
-                )
-                .into_payload_state_root_task(),
-        )
+        match self.state_root_strategy.prepare_payload_builder(PayloadStateRootTaskContext {
+            payload_processor: &self.payload_processor,
+            parent_hash,
+            parent_state_root,
+            timestamp,
+            provider_builder,
+            overlay_factory,
+            config: &self.config,
+        }) {
+            Ok(task) => task,
+            Err(err) => {
+                warn!(
+                    target: "engine::tree::payload_validator",
+                    %err,
+                    %parent_hash,
+                    "failed to prepare payload-builder state-root task"
+                );
+                None
+            }
+        }
     }
 }
 
