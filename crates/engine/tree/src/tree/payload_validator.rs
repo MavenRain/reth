@@ -98,7 +98,9 @@
 use crate::tree::{
     error::{InsertBlockError, InsertBlockErrorKind, InsertPayloadError},
     instrumented_state::{InstrumentedStateProvider, StateProviderMetrics, StateProviderStats},
-    multiproof::{StateRootComputeOutcome, StateRootHandle, StateRootMessage},
+    multiproof::{
+        PayloadStateRootTaskHandle, StateRootComputeOutcome, StateRootHandle, StateRootStreams,
+    },
     payload_processor::{PayloadProcessor, PayloadProcessorSpawnOptions},
     precompile_cache::{CachedPrecompile, CachedPrecompileMetrics, PrecompileCacheMap},
     types::{InsertPayloadResult, ValidationOutput},
@@ -155,6 +157,7 @@ use reth_trie::{
 use reth_trie_db::ChangesetCache;
 use std::{
     collections::HashMap,
+    fmt,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
@@ -187,43 +190,134 @@ where
     N: NodePrimitives,
     Evm: ConfigureEvm<Primitives = N>,
 {
-    /// Returns `true` when the strategy wants access to the retained sparse-trie prune handle.
-    fn needs_sparse_trie_prune(&self, _config: &TreeConfig) -> bool {
-        false
-    }
-
     /// Prepares a per-block state-root task before execution starts.
     fn prepare(
         &self,
-        payload_processor: &PayloadProcessor<Evm>,
-        env: &ExecutionEnv<Evm>,
-        provider_builder: StateProviderBuilder<N, P>,
-        overlay_factory: OverlayStateProviderFactory<P, N>,
-        config: &TreeConfig,
-        parallel_bal_execution: bool,
-        pending_sparse_trie_prune: Option<SparseTrieRetainedPaths>,
-    ) -> ProviderResult<Box<dyn StateRootTask<N>>>;
+        ctx: StateRootTaskContext<'_, N, P, Evm>,
+    ) -> ProviderResult<PreparedStateRootTask<N>>;
+}
+
+/// Data available while preparing one state-root task.
+pub struct StateRootTaskContext<'a, N, P, Evm>
+where
+    N: NodePrimitives,
+    Evm: ConfigureEvm<Primitives = N>,
+{
+    payload_processor: &'a PayloadProcessor<Evm>,
+    env: &'a ExecutionEnv<Evm>,
+    provider_builder: StateProviderBuilder<N, P>,
+    overlay_factory: OverlayStateProviderFactory<P, N>,
+    config: &'a TreeConfig,
+    parallel_bal_execution: bool,
+    pending_sparse_trie_prune: Option<SparseTrieRetainedPaths>,
+}
+
+impl<N, P, Evm> fmt::Debug for StateRootTaskContext<'_, N, P, Evm>
+where
+    N: NodePrimitives,
+    Evm: ConfigureEvm<Primitives = N>,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateRootTaskContext")
+            .field("parallel_bal_execution", &self.parallel_bal_execution)
+            .field("has_pending_sparse_trie_prune", &self.pending_sparse_trie_prune.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, N, P, Evm> StateRootTaskContext<'a, N, P, Evm>
+where
+    N: NodePrimitives,
+    Evm: ConfigureEvm<Primitives = N>,
+{
+    /// Returns the execution environment for the block.
+    pub const fn env(&self) -> &ExecutionEnv<Evm> {
+        self.env
+    }
+
+    /// Returns the task runtime used by payload processing.
+    pub const fn executor(&self) -> &reth_tasks::Runtime {
+        self.payload_processor.executor()
+    }
+
+    /// Returns true when validation will use the parallel BAL execution path.
+    pub const fn parallel_bal_execution(&self) -> bool {
+        self.parallel_bal_execution
+    }
+
+    /// Returns a clone of the state provider builder.
+    pub fn provider_builder(&self) -> StateProviderBuilder<N, P>
+    where
+        P: Clone,
+    {
+        self.provider_builder.clone()
+    }
+}
+
+/// Prepared per-block state-root work and its stream wiring.
+pub struct PreparedStateRootTask<N: NodePrimitives> {
+    task: Box<dyn StateRootTask<N>>,
+    streams: StateRootStreams,
+    hashed_state_rx: Option<mpsc::Receiver<HashedPostState>>,
+}
+
+impl<N: NodePrimitives> fmt::Debug for PreparedStateRootTask<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedStateRootTask")
+            .field("name", &self.task.name())
+            .field("streams", &self.streams)
+            .field("has_hashed_state_rx", &self.hashed_state_rx.is_some())
+            .finish()
+    }
+}
+
+impl<N: NodePrimitives> PreparedStateRootTask<N> {
+    /// Creates a prepared state-root task.
+    pub const fn new(
+        task: Box<dyn StateRootTask<N>>,
+        streams: StateRootStreams,
+        hashed_state_rx: Option<mpsc::Receiver<HashedPostState>>,
+    ) -> Self {
+        Self { task, streams, hashed_state_rx }
+    }
+
+    /// Returns the task name used in logs.
+    pub fn name(&self) -> &'static str {
+        self.task.name()
+    }
+
+    /// Returns stream views used by prewarm.
+    pub fn streams(&self) -> StateRootStreams {
+        self.streams.clone()
+    }
+
+    /// Takes the execution hook, if the task wants normal execution updates.
+    pub fn take_execution_hook(&mut self) -> Option<Box<dyn OnStateHook + 'static>> {
+        self.streams
+            .take_execution_stream()
+            .map(|stream| Box::new(stream.state_hook()) as Box<dyn OnStateHook + 'static>)
+    }
+
+    /// Takes the optional hashed-state receiver produced by the task.
+    pub fn take_hashed_state_rx(&mut self) -> Option<mpsc::Receiver<HashedPostState>> {
+        self.hashed_state_rx.take()
+    }
+
+    /// Completes the task after execution.
+    pub fn finish(
+        &mut self,
+        block: &RecoveredBlock<N::Block>,
+        output: Arc<BlockExecutionOutput<N::Receipt>>,
+        hashed_state: &LazyHashedPostState,
+    ) -> ProviderResult<StateRootTaskOutcome> {
+        self.task.finish(block, output, hashed_state)
+    }
 }
 
 /// Per-block state-root task prepared before execution and finished after execution.
 pub trait StateRootTask<N: NodePrimitives>: Send {
     /// Human-readable strategy name used in logs.
     fn name(&self) -> &'static str;
-
-    /// Sender used by prewarm/BAL paths to stream sparse-trie updates, if this task needs them.
-    fn sparse_trie_updates_tx(&self) -> Option<crossbeam_channel::Sender<StateRootMessage>> {
-        None
-    }
-
-    /// Hook installed on the EVM database before execution, if this task streams normal state.
-    fn execution_hook(&self) -> Option<Box<dyn OnStateHook + 'static>> {
-        None
-    }
-
-    /// Optional hashed-state receiver produced by a streaming state-root task.
-    fn take_hashed_state_rx(&mut self) -> Option<mpsc::Receiver<HashedPostState>> {
-        None
-    }
 
     /// Completes the task after execution.
     fn finish(
@@ -276,47 +370,60 @@ where
         + 'static,
     Evm: ConfigureEvm<Primitives = N> + 'static,
 {
-    fn needs_sparse_trie_prune(&self, config: &TreeConfig) -> bool {
-        !config.skip_state_root() && !config.state_root_fallback()
-    }
-
     fn prepare(
         &self,
-        payload_processor: &PayloadProcessor<Evm>,
-        env: &ExecutionEnv<Evm>,
-        provider_builder: StateProviderBuilder<N, P>,
-        overlay_factory: OverlayStateProviderFactory<P, N>,
-        config: &TreeConfig,
-        parallel_bal_execution: bool,
-        pending_sparse_trie_prune: Option<SparseTrieRetainedPaths>,
-    ) -> ProviderResult<Box<dyn StateRootTask<N>>> {
+        ctx: StateRootTaskContext<'_, N, P, Evm>,
+    ) -> ProviderResult<PreparedStateRootTask<N>> {
+        let StateRootTaskContext {
+            payload_processor,
+            env,
+            provider_builder,
+            overlay_factory,
+            config,
+            parallel_bal_execution,
+            pending_sparse_trie_prune,
+        } = ctx;
+
         if config.skip_state_root() {
-            return Ok(Box::new(SkippedStateRootTask {}))
+            return Ok(PreparedStateRootTask::new(
+                Box::new(SkippedStateRootTask {}),
+                StateRootStreams::empty(),
+                None,
+            ))
         }
 
         if config.state_root_fallback() {
-            return Ok(Box::new(SynchronousStateRootTask { provider_builder }))
+            return Ok(PreparedStateRootTask::new(
+                Box::new(SynchronousStateRootTask { provider_builder }),
+                StateRootStreams::empty(),
+                None,
+            ))
         }
 
         let halve_workers =
             env.transaction_count <= PayloadProcessor::<Evm>::SMALL_BLOCK_PROOF_WORKER_TX_THRESHOLD;
-        let handle = payload_processor.spawn_state_root(
+        let mut handle = payload_processor.spawn_state_root(
             overlay_factory.clone(),
             env.parent_state_root,
             halve_workers,
             config,
             pending_sparse_trie_prune,
         );
+        let streams = handle.streams(!parallel_bal_execution);
+        let hashed_state_rx = Some(handle.take_hashed_state_rx());
 
-        Ok(Box::new(SparseTrieStateRootTask {
-            handle,
-            provider_builder,
-            overlay_factory,
-            executor: payload_processor.executor().clone(),
-            timeout: config.state_root_task_timeout(),
-            compare_trie_updates: config.always_compare_trie_updates(),
-            install_execution_hook: !parallel_bal_execution,
-        }))
+        Ok(PreparedStateRootTask::new(
+            Box::new(SparseTrieStateRootTask {
+                handle,
+                provider_builder,
+                overlay_factory,
+                executor: payload_processor.executor().clone(),
+                timeout: config.state_root_task_timeout(),
+                compare_trie_updates: config.always_compare_trie_updates(),
+            }),
+            streams,
+            hashed_state_rx,
+        ))
     }
 }
 
@@ -373,7 +480,6 @@ struct SparseTrieStateRootTask<N: NodePrimitives, P> {
     executor: reth_tasks::Runtime,
     timeout: Option<Duration>,
     compare_trie_updates: bool,
-    install_execution_hook: bool,
 }
 
 impl<N, P> SparseTrieStateRootTask<N, P>
@@ -452,19 +558,6 @@ where
 {
     fn name(&self) -> &'static str {
         "sparse-trie"
-    }
-
-    fn sparse_trie_updates_tx(&self) -> Option<crossbeam_channel::Sender<StateRootMessage>> {
-        Some(self.handle.updates_tx().clone())
-    }
-
-    fn execution_hook(&self) -> Option<Box<dyn OnStateHook + 'static>> {
-        self.install_execution_hook
-            .then(|| Box::new(self.handle.state_hook()) as Box<dyn OnStateHook + 'static>)
-    }
-
-    fn take_hashed_state_rx(&mut self) -> Option<mpsc::Receiver<HashedPostState>> {
-        Some(self.handle.take_hashed_state_rx())
     }
 
     fn finish(
@@ -1051,21 +1144,20 @@ where
         let parallel_bal_execution = ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()));
 
         // Prepare the state-root task before execution so it can provide streaming hooks.
-        let pending_sparse_trie_prune =
-            if self.state_root_strategy.needs_sparse_trie_prune(&self.config) {
-                ctx.take_sparse_trie_prune()
-            } else {
-                None
-            };
-        let mut state_root_task = ensure_ok!(self.state_root_strategy.prepare(
-            &self.payload_processor,
-            &env,
-            provider_builder.clone(),
-            overlay_factory.clone(),
-            &self.config,
-            parallel_bal_execution,
-            pending_sparse_trie_prune,
-        ));
+        let pending_sparse_trie_prune = (!self.config.skip_state_root() &&
+            !self.config.state_root_fallback())
+        .then(|| ctx.take_sparse_trie_prune())
+        .flatten();
+        let mut state_root_task =
+            ensure_ok!(self.state_root_strategy.prepare(StateRootTaskContext {
+                payload_processor: &self.payload_processor,
+                env: &env,
+                provider_builder: provider_builder.clone(),
+                overlay_factory: overlay_factory.clone(),
+                config: &self.config,
+                parallel_bal_execution,
+                pending_sparse_trie_prune,
+            }));
         let state_root_task_name = state_root_task.name();
 
         debug!(
@@ -1074,8 +1166,8 @@ where
             "Prepared state root task"
         );
 
-        let to_sparse_trie_task = state_root_task.sparse_trie_updates_tx();
-        let execution_state_hook = state_root_task.execution_hook();
+        let state_root_streams = state_root_task.streams();
+        let execution_state_hook = state_root_task.take_execution_hook();
 
         // Spawn transaction conversion and prewarming.
         let processor_options = PayloadProcessorSpawnOptions::new(parallel_bal_execution, None);
@@ -1083,7 +1175,7 @@ where
             env.clone(),
             txs,
             provider_builder.clone(),
-            to_sparse_trie_task,
+            state_root_streams,
             processor_options,
         ));
 
@@ -1535,7 +1627,7 @@ where
     ///
     /// Inside, this:
     /// 1. Creates a shared parent-state cache handle for provider-backed workers.
-    /// 2. Relies on BAL prewarm to stream sparse-trie updates and optional state prefetches.
+    /// 2. Relies on BAL prewarm to stream state-root updates and optional state prefetches.
     /// 3. Spawns the receipt-root task.
     /// 4. Calls [`crate::tree::payload_processor::bal::execute_block`].
     /// 5. Returns the rebuilt BAL for post-execution consensus validation.
@@ -1773,20 +1865,20 @@ where
 
     /// Spawns transaction conversion and cache prewarming for payload validation.
     ///
-    /// State-root tasks are prepared before this method and can provide a sparse-trie update sink
-    /// that prewarm uses for BAL-derived or transaction-derived updates.
+    /// State-root tasks are prepared before this method and can provide streams that prewarm uses
+    /// for BAL-derived authoritative updates or transaction-derived hints.
     #[instrument(
         level = "debug",
         target = "engine::tree::payload_validator",
         skip_all,
-        fields(has_sparse_trie_sink = to_sparse_trie_task.is_some(), parallel_bal_execution = options.parallel_bal_execution)
+        fields(has_state_root_streams = !state_root_streams.is_empty(), parallel_bal_execution = options.parallel_bal_execution)
     )]
     fn spawn_payload_processor<T: ExecutableTxIterator<Evm>>(
         &mut self,
         env: ExecutionEnv<Evm>,
         txs: T,
         provider_builder: StateProviderBuilder<N, P>,
-        to_sparse_trie_task: Option<crossbeam_channel::Sender<StateRootMessage>>,
+        state_root_streams: StateRootStreams,
         options: PayloadProcessorSpawnOptions,
     ) -> Result<
         PayloadHandle<
@@ -1798,11 +1890,11 @@ where
     > {
         let PayloadProcessorSpawnOptions { parallel_bal_execution, .. } = options;
         let start = Instant::now();
-        let handle = self.payload_processor.spawn_with_state_root_sink(
+        let handle = self.payload_processor.spawn_with_state_root_streams(
             env,
             txs,
             provider_builder,
-            to_sparse_trie_task,
+            state_root_streams,
             parallel_bal_execution,
         );
 
@@ -2131,13 +2223,13 @@ pub trait EngineValidator<
     /// Returns [`SavedCache`] for the given block hash.
     fn cache_for(&self, _block_hash: B256) -> Option<SavedCache>;
 
-    /// Spawns a sparse trie pipeline and returns a handle for the payload builder.
-    fn sparse_trie_handle_for(
+    /// Spawns a state-root task and returns an opaque handle for the payload builder.
+    fn payload_state_root_task_for(
         &self,
         parent_hash: B256,
         parent_state_root: B256,
         state: &EngineApiTreeState<N>,
-    ) -> Option<StateRootHandle>;
+    ) -> Option<PayloadStateRootTaskHandle>;
 }
 
 impl<N, Types, P, Evm, V> EngineValidator<Types> for BasicEngineValidator<P, Evm, V>
@@ -2221,25 +2313,30 @@ where
         Some(self.payload_processor.cache_for(block_hash))
     }
 
-    fn sparse_trie_handle_for(
+    fn payload_state_root_task_for(
         &self,
         parent_hash: B256,
         parent_state_root: B256,
         state: &EngineApiTreeState<N>,
-    ) -> Option<StateRootHandle> {
+    ) -> Option<PayloadStateRootTaskHandle> {
         let overlay_factory = OverlayStateProviderFactory::new(
             self.provider.clone(),
             Self::overlay_builder_for_parent(parent_hash, state, self.changeset_cache.clone()),
         );
 
-        Some(self.payload_processor.spawn_state_root(
-            overlay_factory,
-            parent_state_root,
-            // Full proof workers — tx count unknown at FCU time (block built incrementally)
-            false,
-            &self.config,
-            None,
-        ))
+        Some(
+            self.payload_processor
+                .spawn_state_root(
+                    overlay_factory,
+                    parent_state_root,
+                    // Full proof workers — tx count unknown at FCU time (block built
+                    // incrementally)
+                    false,
+                    &self.config,
+                    None,
+                )
+                .into_payload_state_root_task(),
+        )
     }
 }
 
